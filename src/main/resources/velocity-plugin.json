@@ -1,8 +1,8 @@
 {
   "id": "zihou",
   "name": "Zihou",
-  "version": "${project.version}",
-  "description": "${project.description}",
+  "version": "${projectVersion}",
+  "description": "A Velocity plugin that announces the time to the server",
   "authors": [
     "Siroshun09"
   ],

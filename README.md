@@ -51,13 +51,13 @@ Both commands require the `zihou.command` permission.
 
 ## Building
 
-Building requires JDK 25 and Maven.
+Building requires JDK 25.
 
 ```shell
-mvn clean package
+./gradlew clean build
 ```
 
-The built plugin is written to `target/Zihou-1.0.jar`.
+The built plugin is written to `build/libs/Zihou-1.1.jar`.
 
 ## License
 
