@@ -17,7 +17,8 @@ import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.time.ZoneId;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class ZihouVelocity {
@@ -26,8 +27,11 @@ public class ZihouVelocity {
     private final Logger logger;
     private final Path dataDirectory;
 
-    private final AtomicReference<ZihouConfig> configRef = new AtomicReference<>(ZihouConfig.DEFAULT);
-    private ScheduledTask scheduledTask;
+    private static final Duration ANNOUNCE_WINDOW = Duration.ofMinutes(1);
+
+    private final AtomicReference<Zihou> zihouRef = new AtomicReference<>(Zihou.create(ZihouConfig.DEFAULT));
+    // The start of the latest hour seen by tick(). Each hour is announced at most once.
+    private final AtomicReference<Instant> lastHourRef = new AtomicReference<>();
 
     @Inject
     public ZihouVelocity(@NotNull ProxyServer server, @NotNull Logger logger,
@@ -39,18 +43,19 @@ public class ZihouVelocity {
 
     @Subscribe
     public void onEnable(ProxyInitializeEvent ignored) {
+        ZihouConfig config = ZihouConfig.DEFAULT;
         try {
-            this.configRef.set(ZihouConfig.loadFromYaml(this.dataDirectory.resolve("config.yml")));
+            config = ZihouConfig.loadFromYaml(this.dataDirectory.resolve("config.yml"));
         } catch (IOException e) {
             this.logger.error("Could not load config.yml: {}", e.getMessage());
         }
 
-        ZoneId zoneId = this.configRef.get().tryParseTimezoneId();
-        if (zoneId == null) {
-            this.logger.warn("Could not parse timezone id: {}", this.configRef.get().timezoneId());
+        if (config.tryParseTimezoneId() == null) {
+            this.logger.warn("Could not parse timezone id: {}", config.timezoneId());
         }
 
-        this.scheduleNext(false);
+        this.zihouRef.set(Zihou.create(config));
+        this.server.getScheduler().buildTask(this, this::tick).repeat(Duration.ofSeconds(1)).schedule();
         this.registerCommand();
     }
 
@@ -80,14 +85,12 @@ public class ZihouVelocity {
                                 return 0;
                             }
 
-                            ZoneId zoneId = config.tryParseTimezoneId();
-                            if (zoneId == null) {
+                            if (config.tryParseTimezoneId() == null) {
                                 context.getSource().sendMessage(Component.text("Zihou: Could not parse timezone id: " + config.timezoneId(), NamedTextColor.YELLOW));
                                 return 0;
                             }
 
-                            this.configRef.set(config);
-                            this.scheduleNext(true);
+                            this.zihouRef.set(Zihou.create(config));
                             context.getSource().sendMessage(Component.text("Zihou: config.yml reloaded", NamedTextColor.GRAY));
                             return Command.SINGLE_SUCCESS;
                         })
@@ -95,7 +98,7 @@ public class ZihouVelocity {
                 .then(
                     BrigadierCommand.literalArgumentBuilder("test")
                         .executes(context -> {
-                            Zihou.create(this.configRef.get()).announce(context.getSource());
+                            this.zihouRef.get().announceNow(context.getSource());
                             return Command.SINGLE_SUCCESS;
                         })
                 )
@@ -106,18 +109,19 @@ public class ZihouVelocity {
         );
     }
 
-    private synchronized void scheduleNext(boolean cancel) {
-        if (cancel && this.scheduledTask != null) {
-            this.scheduledTask.cancel();
+    private void tick() {
+        Zihou zihou = this.zihouRef.get();
+        Instant hour = zihou.currentHourStart();
+        if (hour == null) {
+            return;
         }
 
-        Zihou zihou = Zihou.create(this.configRef.get());
-        this.scheduledTask = this.server.getScheduler()
-            .buildTask(this, () -> {
-                zihou.announce(this.server);
-                this.scheduleNext(false);
-            })
-            .delay(zihou.calculateTaskDelay())
-            .schedule();
+        Instant last = this.lastHourRef.getAndAccumulate(hour, (prev, cur) -> prev == null || cur.isAfter(prev) ? cur : prev);
+        boolean isNewHour = last == null || hour.isAfter(last);
+        // Do not announce an hour that began long ago (e.g. right after startup or a timezone change).
+        boolean justStarted = Duration.between(hour, zihou.clock().instant()).compareTo(ANNOUNCE_WINDOW) < 0;
+        if (isNewHour && justStarted) {
+            zihou.announce(this.server, hour);
+        }
     }
 }

@@ -2,17 +2,15 @@ package net.okocraft.zihou;
 
 import net.kyori.adventure.audience.Audience;
 import net.kyori.adventure.text.Component;
-import org.jetbrains.annotations.VisibleForTesting;
+import org.jetbrains.annotations.Nullable;
 
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAccessor;
-import java.time.zone.ZoneRules;
 import java.util.function.Function;
 
 public record Zihou(Clock clock, Function<TemporalAccessor, Component> toMessage) {
@@ -25,32 +23,23 @@ public record Zihou(Clock clock, Function<TemporalAccessor, Component> toMessage
         );
     }
 
-    public void announce(Audience audience) {
-        audience.sendMessage(this.toMessage.apply(getAdjustedNow()));
+    /**
+     * Returns the instant at which the current local hour started.
+     *
+     * @return the start of the current hour, or {@code null} if this hour did not start on the hour
+     * because of a DST transition (e.g. local 02:30 right after a 02:00 -> 02:30 shift)
+     */
+    public @Nullable Instant currentHourStart() {
+        ZonedDateTime now = ZonedDateTime.now(this.clock);
+        LocalDateTime hour = now.toLocalDateTime().truncatedTo(ChronoUnit.HOURS);
+        return now.getZone().getRules().isValidOffset(hour, now.getOffset()) ? hour.toInstant(now.getOffset()) : null;
     }
 
-    public Duration calculateTaskDelay() {
-        ZoneId zone = this.clock.getZone();
-        ZoneRules rules = zone.getRules();
-        Instant now = this.clock.instant();
-
-        LocalDateTime candidate = LocalDateTime.ofInstant(now, zone).truncatedTo(ChronoUnit.HOURS);
-
-        while (true) {
-            for (ZoneOffset offset : rules.getValidOffsets(candidate)) { // empty if the local hour is in a DST gap
-                Instant instant = candidate.toInstant(offset);
-                if (instant.isAfter(now)) {
-                    return Duration.between(now, instant);
-                }
-            }
-            candidate = candidate.plusHours(1);
-        }
+    public void announce(Audience audience, Instant hourStart) {
+        audience.sendMessage(this.toMessage.apply(LocalDateTime.ofInstant(hourStart, this.clock.getZone())));
     }
 
-    @VisibleForTesting
-    LocalDateTime getAdjustedNow() {
-        LocalDateTime now = LocalDateTime.now(this.clock);
-        return now.getMinute() == 59 && now.getSecond() == 59 ? now.truncatedTo(ChronoUnit.HOURS).plusHours(1) : now;
+    public void announceNow(Audience audience) {
+        audience.sendMessage(this.toMessage.apply(LocalDateTime.now(this.clock)));
     }
-
 }
