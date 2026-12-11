@@ -17,6 +17,8 @@ import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.ZoneId;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -27,7 +29,13 @@ public class ZihouVelocity {
     private final Path dataDirectory;
 
     private final AtomicReference<ZihouConfig> configRef = new AtomicReference<>(ZihouConfig.DEFAULT);
+
+    // Guarded by this. Only the task created by the latest scheduleNext() may announce,
+    // and each hour boundary is announced at most once.
     private ScheduledTask scheduledTask;
+    private long generation;
+    private Instant lastAnnounced;
+    private boolean shutdown;
 
     @Inject
     public ZihouVelocity(@NotNull ProxyServer server, @NotNull Logger logger,
@@ -50,12 +58,22 @@ public class ZihouVelocity {
             this.logger.warn("Could not parse timezone id: {}", this.configRef.get().timezoneId());
         }
 
-        this.scheduleNext(false);
+        synchronized (this) {
+            this.scheduleNext();
+        }
         this.registerCommand();
     }
 
     @Subscribe
     public void onDisable(ProxyShutdownEvent ignored) {
+        synchronized (this) {
+            this.shutdown = true;
+            this.generation++;
+            if (this.scheduledTask != null) {
+                this.scheduledTask.cancel();
+                this.scheduledTask = null;
+            }
+        }
         this.server.getScheduler().tasksByPlugin(this).forEach(ScheduledTask::cancel);
     }
 
@@ -86,8 +104,10 @@ public class ZihouVelocity {
                                 return 0;
                             }
 
-                            this.configRef.set(config);
-                            this.scheduleNext(true);
+                            synchronized (this) {
+                                this.configRef.set(config);
+                                this.scheduleNext();
+                            }
                             context.getSource().sendMessage(Component.text("Zihou: config.yml reloaded", NamedTextColor.GRAY));
                             return Command.SINGLE_SUCCESS;
                         })
@@ -95,7 +115,7 @@ public class ZihouVelocity {
                 .then(
                     BrigadierCommand.literalArgumentBuilder("test")
                         .executes(context -> {
-                            Zihou.create(this.configRef.get()).announce(context.getSource());
+                            Zihou.create(this.configRef.get()).announceNow(context.getSource());
                             return Command.SINGLE_SUCCESS;
                         })
                 )
@@ -106,18 +126,52 @@ public class ZihouVelocity {
         );
     }
 
-    private synchronized void scheduleNext(boolean cancel) {
-        if (cancel && this.scheduledTask != null) {
+    /**
+     * Replaces the current task with a new one for the next hour boundary. Must be called while holding the lock.
+     */
+    private void scheduleNext() {
+        if (this.shutdown) {
+            return;
+        }
+
+        if (this.scheduledTask != null) {
             this.scheduledTask.cancel();
+            this.scheduledTask = null;
         }
 
         Zihou zihou = Zihou.create(this.configRef.get());
+        Instant now = zihou.now();
+        // Never pick a boundary that was already announced, even if the previous task fired slightly early.
+        Instant base = this.lastAnnounced != null && this.lastAnnounced.isAfter(now) ? this.lastAnnounced : now;
+        Instant target = zihou.nextAnnouncementAfter(base);
+        long taskGeneration = ++this.generation;
+
         this.scheduledTask = this.server.getScheduler()
-            .buildTask(this, () -> {
-                zihou.announce(this.server);
-                this.scheduleNext(false);
-            })
-            .delay(zihou.calculateTaskDelay())
+            .buildTask(this, () -> this.run(taskGeneration, zihou, target))
+            .delay(Duration.between(now, target))
             .schedule();
+    }
+
+    private void run(long taskGeneration, Zihou zihou, Instant target) {
+        synchronized (this) {
+            if (this.shutdown || taskGeneration != this.generation) {
+                return; // superseded by reload or shutdown
+            }
+
+            this.scheduledTask = null; // this task is finishing; do not cancel (interrupt) it in scheduleNext()
+
+            boolean announce = this.lastAnnounced == null || target.isAfter(this.lastAnnounced);
+            if (announce) {
+                this.lastAnnounced = target;
+            }
+
+            this.scheduleNext();
+
+            if (!announce) {
+                return;
+            }
+        }
+
+        zihou.announce(this.server, target);
     }
 }

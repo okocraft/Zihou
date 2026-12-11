@@ -1,7 +1,9 @@
 package net.okocraft.zihou;
 
+import net.kyori.adventure.audience.Audience;
 import net.kyori.adventure.text.Component;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -11,38 +13,40 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.temporal.TemporalAccessor;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 class ZihouTest {
 
-    @ParameterizedTest
-    @MethodSource("getAdjustedNowTestCases")
-    void getAdjustedNow(GetAdjustedNowTestCase testCase) {
-        Clock clock = Clock.fixed(testCase.now.atZone(testCase.zone).toInstant(), testCase.zone);
-        Zihou zihou = new Zihou(clock, _ -> Component.empty());
-        Assertions.assertEquals(testCase.expected, zihou.getAdjustedNow());
+    @Test
+    void nextAnnouncementAfterIsStrictlyAfterAnAnnouncedBoundary() {
+        ZoneId zone = ZoneId.of("Asia/Tokyo");
+        Zihou zihou = new Zihou(Clock.system(zone), _ -> Component.empty());
+        Instant three = LocalDateTime.of(2025, 1, 2, 3, 0, 0).atZone(zone).toInstant();
+        Instant four = LocalDateTime.of(2025, 1, 2, 4, 0, 0).atZone(zone).toInstant();
+
+        // The task fired 10ms early: the target is still 03:00.
+        Assertions.assertEquals(three, zihou.nextAnnouncementAfter(three.minusMillis(10)));
+        // Once 03:00 has been announced, the next target must be 04:00, not 03:00 again.
+        Assertions.assertEquals(four, zihou.nextAnnouncementAfter(three));
     }
 
-    private record GetAdjustedNowTestCase(ZoneId zone, LocalDateTime now, LocalDateTime expected) {
-        @Override
-        public String toString() {
-            return this.zone + " " + this.now.toString() + " -> " + this.expected;
-        }
-    }
+    @Test
+    void announceUsesTargetTime() {
+        ZoneId zone = ZoneId.of("Asia/Tokyo");
+        Instant target = LocalDateTime.of(2025, 1, 2, 3, 0, 0).atZone(zone).toInstant();
+        // The clock is slightly before the target, as when the scheduler fires early.
+        Clock clock = Clock.fixed(target.minusMillis(10), zone);
+        AtomicReference<TemporalAccessor> rendered = new AtomicReference<>();
+        Zihou zihou = new Zihou(clock, time -> {
+            rendered.set(time);
+            return Component.empty();
+        });
 
-    private static Stream<GetAdjustedNowTestCase> getAdjustedNowTestCases() {
-        return Stream.of(
-                ZoneOffset.UTC,
-                ZoneId.of("Australia/Adelaide"),
-                ZoneId.of("Asia/Kathmandu"),
-                ZoneId.of("Asia/Tokyo")
-            )
-            .flatMap(zone -> Stream.of(
-                new GetAdjustedNowTestCase(zone, LocalDateTime.of(2025, 1, 2, 2, 59, 58), LocalDateTime.of(2025, 1, 2, 2, 59, 58)),
-                new GetAdjustedNowTestCase(zone, LocalDateTime.of(2025, 1, 2, 2, 59, 59), LocalDateTime.of(2025, 1, 2, 3, 0, 0)),
-                new GetAdjustedNowTestCase(zone, LocalDateTime.of(2025, 1, 2, 3, 0, 0), LocalDateTime.of(2025, 1, 2, 3, 0, 0)),
-                new GetAdjustedNowTestCase(zone, LocalDateTime.of(2025, 1, 2, 3, 0, 59), LocalDateTime.of(2025, 1, 2, 3, 0, 59))
-            ));
+        zihou.announce(Audience.empty(), target);
+
+        Assertions.assertEquals(LocalDateTime.of(2025, 1, 2, 3, 0, 0), rendered.get());
     }
 
     @ParameterizedTest
